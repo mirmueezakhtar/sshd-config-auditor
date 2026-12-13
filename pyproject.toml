@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sshd-config-auditor"
+version = "1.0.0"
+description = "CIS-style hardening checks for OpenSSH sshd_config, with fix lines, JSON/SARIF and Ansible output"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Mir Mueez Akhtar" }]
+keywords = ["ssh", "sshd", "openssh", "cis", "hardening", "audit", "security", "sarif"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Topic :: Security",
+  "Topic :: System :: Systems Administration",
+]
+
+[project.urls]
+Homepage = "https://github.com/mirmueezakhtar/sshd-config-auditor"
+
+[project.scripts]
+sshd-config-auditor = "sshd_config_auditor.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
