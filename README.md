@@ -1,3 +1,222 @@
 # sshd-config-auditor
 
-Checks an OpenSSH server config against CIS-style hardening rules. Work in progress.
+[![tests](https://github.com/mirmueezakhtar/sshd-config-auditor/actions/workflows/tests.yml/badge.svg)](https://github.com/mirmueezakhtar/sshd-config-auditor/actions/workflows/tests.yml)
+
+A small Python CLI that reads an OpenSSH server config (`sshd_config`, including its `Include` files and `Match` blocks) and checks it against CIS-style hardening rules. For every problem it tells you where the setting is, why it matters, and the exact line to put in the file. It can also print JSON, SARIF for GitHub code scanning, or an Ansible playbook that applies the fixes.
+
+No dependencies outside the Python standard library.
+
+## Why I made it
+
+Every time I set up a VPS or a lab box for my SOC work I ended up going through the same CIS checklist by hand: root login, password auth, old CBC ciphers, `MaxAuthTries` and so on. Two things kept catching me out:
+
+- Ubuntu puts an `Include /etc/ssh/sshd_config.d/*.conf` line at the top of the file, and sshd uses the **first** value it sees. So a cloud-init file saying `PasswordAuthentication yes` silently beats the `no` you wrote further down.
+- A `Match` block for one address or group can turn password login back on, and nobody looks at those.
+
+Lynis and ssh-audit are great, but Lynis is a whole-system scanner and ssh-audit connects to a running server over the network. I wanted something that reads the config file itself, follows the same rules sshd follows, and gives me fix lines I can paste or push with Ansible.
+
+## Install
+
+```bash
+pip install git+https://github.com/mirmueezakhtar/sshd-config-auditor
+```
+
+Or from a clone:
+
+```bash
+git clone https://github.com/mirmueezakhtar/sshd-config-auditor
+cd sshd-config-auditor
+pip install -e .
+```
+
+Python 3.10 or newer.
+
+## Usage
+
+Audit the config on the current machine (reads `/etc/ssh/sshd_config`, may need `sudo` if the file isn't world readable):
+
+```bash
+sshd-config-auditor
+```
+
+Audit a specific file. This is from the weak example in this repo:
+
+```
+$ sshd-config-auditor examples/sshd_config.weak --only SSH-001,SSH-004,SSH-009
+HIGH       SSH-001  Root login over SSH is disabled
+           where:   examples/sshd_config.weak:6
+           current: yes
+           why:     Logging in as root directly removes the audit trail of who did what and gives attackers a known username to target. Log in as a normal user and use sudo.
+           fix:     PermitRootLogin no
+
+HIGH       SSH-004  No weak ciphers
+           where:   examples/sshd_config.weak:14
+           current: aes128-cbc, 3des-cbc
+           why:     CBC-mode and RC4 ciphers have known practical attacks (plaintext recovery, Terrapin-style prefix truncation with CBC-EtM). Use chacha20-poly1305, AES-GCM or AES-CTR.
+           fix:     Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr
+
+MEDIUM     SSH-009  Access is limited with AllowUsers/AllowGroups
+           where:   not set, using default
+           current: not set (default)
+           why:     Without an allow list every local account with a shell can log in over SSH, including service accounts nobody watches.
+           fix:     AllowGroups ssh-users
+
+0/3 checks passed (score 0%), 3 findings: 2 high, 1 medium
+```
+
+The full run on that file finds 15 problems. The hardened example passes every global check, but the tool still catches the `Match` block that turns passwords back on for one IP:
+
+```
+$ sshd-config-auditor examples/sshd_config.hardened
+MEDIUM     SSH-002  Password authentication is disabled
+           where:   examples/sshd_config.hardened:40  [Match Address 192.168.10.50]
+           current: yes
+           why:     Passwords can be brute-forced and phished. Keys (or keys plus MFA) stop the large background noise of SSH guessing attacks.
+           fix:     PasswordAuthentication no
+
+27/27 checks passed (score 100%), 1 finding: 1 medium
+```
+
+### Using `sshd -T` (most accurate)
+
+`sshd -T` prints the config sshd will really use, with distro defaults applied. Feed it in:
+
+```
+$ sudo sshd -T | sshd-config-auditor --sshd-t -
+...
+15/27 checks passed (score 56%), 12 findings: 1 high, 4 medium, 7 low
+```
+
+That line is from `examples/sshd-T.ubuntu24.txt`, the output of a fresh Ubuntu 24.04 server. `--run-sshd-t` runs the command for you. If you pipe `sshd -T` output into `-` the tool also detects it automatically.
+
+### In CI
+
+```bash
+sshd-config-auditor deploy/sshd_config --format sarif -o sshd.sarif --fail-on high
+```
+
+Exit code is 1 when there is a finding at or above `--fail-on`, 2 for errors such as a missing file, and 0 otherwise. Upload the SARIF file with `github/codeql-action/upload-sarif` to see findings in the Security tab with line numbers.
+
+### Generate an Ansible playbook
+
+```
+$ sshd-config-auditor examples/sshd_config.weak --only SSH-001 -f ansible
+# Generated by sshd-config-auditor. Review before running.
+- name: Harden sshd_config
+  hosts: all
+  become: true
+  tasks:
+    - name: "SSH-001 Root login over SSH is disabled"
+      ansible.builtin.lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^\s*#?\s*PermitRootLogin\s'
+        line: "PermitRootLogin no"
+        insertbefore: '^\s*Match\s'
+        firstmatch: true
+        validate: /usr/sbin/sshd -t -f %s
+      notify: Restart sshd
+  handlers:
+    - name: Restart sshd
+      ...
+```
+
+`validate` runs `sshd -t` on the new file before it replaces the old one, so a typo can't lock you out. Still, keep a second session open when you restart sshd on a remote box.
+
+## Options
+
+| Option | What it does |
+|---|---|
+| `PATH` | sshd_config to audit. Default `/etc/ssh/sshd_config`. `-` reads stdin. |
+| `--sshd-t FILE` | Audit saved `sshd -T` output (`-` for stdin). |
+| `--run-sshd-t` | Run `sshd -T` here and audit it. Usually needs root. |
+| `-f, --format` | `text` (default), `json`, `sarif`, `ansible`. |
+| `-o, --output FILE` | Write the report to a file. |
+| `--fail-on SEVERITY` | Exit 1 if a finding is at least `info`/`low`/`medium`/`high`/`critical`. |
+| `--only IDS` / `--skip IDS` | Comma separated check ids, e.g. `--skip SSH-020,SSH-025`. |
+| `--show-passed` | Also print the checks that passed. |
+| `--list-checks` | Print every check id, severity and title. |
+| `--no-color` | No ANSI colors (also respects `NO_COLOR`). |
+
+## What it checks
+
+| ID | Severity | Check |
+|---|---|---|
+| SSH-001 | high | `PermitRootLogin no` |
+| SSH-002 | medium | `PasswordAuthentication no` |
+| SSH-003 | critical | `PermitEmptyPasswords no` |
+| SSH-004 | high | no CBC, 3DES, arcfour or blowfish ciphers |
+| SSH-005 | medium | no MD5, SHA-1, RIPEMD or 64-bit MACs |
+| SSH-006 | medium | no SHA-1 Diffie-Hellman key exchange |
+| SSH-007 | medium | `MaxAuthTries` 4 or less |
+| SSH-008 | low | `X11Forwarding no` |
+| SSH-009 | medium | `AllowUsers`/`AllowGroups`/`DenyUsers`/`DenyGroups` set |
+| SSH-010 | low | `Banner` set |
+| SSH-011 | low | `LogLevel` INFO or VERBOSE |
+| SSH-012 | medium | `IgnoreRhosts yes` |
+| SSH-013 | medium | `HostbasedAuthentication no` |
+| SSH-014 | medium | `PermitUserEnvironment no` |
+| SSH-015 | low | `LoginGraceTime` 1 to 60 seconds |
+| SSH-016 | low | `ClientAliveInterval` 1-900 and `ClientAliveCountMax` 1-3 |
+| SSH-017 | low | `MaxStartups` 10:30:60 or stricter |
+| SSH-018 | low | `MaxSessions` 10 or less |
+| SSH-019 | low | `UsePAM yes` |
+| SSH-020 | low | `AllowTcpForwarding no` (CIS level 2) |
+| SSH-021 | critical | no SSH protocol 1 |
+| SSH-022 | high | no DSA host keys |
+| SSH-023 | medium | `PubkeyAuthentication yes` |
+| SSH-024 | medium | `StrictModes yes` |
+| SSH-025 | low | `AllowAgentForwarding no` |
+| SSH-026 | low | `GatewayPorts no` |
+| SSH-027 | low | `PermitTunnel no` |
+
+## How it works
+
+1. **Parsing.** Lines are split the way sshd does it (`Keyword value` or `Keyword=value`, case-insensitive keywords, `#` comments). `Include` is expanded in place with globs, relative paths are resolved from the config's folder. `Match` starts a block that lasts until the next `Match` (or `Match all`).
+2. **First value wins.** For normal keywords the first occurrence in the global section is the effective one, exactly like sshd. List keywords (`HostKey`, `AllowUsers`, `AcceptEnv`, ...) are collected instead.
+3. **Defaults.** If a keyword isn't set, the upstream OpenSSH 9.x default is used and the finding says `(default)`. This is why an empty config still fails a lot of checks.
+4. **Algorithm lists.** `Ciphers`, `MACs` and `KexAlgorithms` support OpenSSH's `+alg` (append to default), `-alg` (remove, with wildcards) and `^alg` (put first). The tool applies them to the default list before checking, so `Ciphers +aes256-cbc` is correctly flagged.
+5. **Match blocks.** After the global pass, each `Match` block is overlaid on the global config and the checks that touch its keywords run again. A finding is only added when the block makes things worse than global.
+
+## Compared to other tools
+
+- **ssh-audit** connects to a live server and checks what it offers on the wire (algorithms, host keys, known CVEs for the version). It's better for crypto details and doesn't need file access, but it can't see things like `PermitRootLogin`, `AllowGroups` or `Match` blocks. I use both.
+- **Lynis** audits the whole system and has a handful of SSH tests. It's broad, this is narrow: more SSH checks, fix lines, SARIF and Ansible output, and it works on a config file copied off the server.
+
+## Limitations
+
+- Defaults are upstream OpenSSH. Debian/Ubuntu and RHEL patch some of them (for example `UsePAM yes`, and RHEL's crypto policies decide ciphers). Use `sshd -T` input for exact results.
+- `Match` blocks are checked one at a time. I don't evaluate whether two blocks overlap for the same user.
+- `sshd -T` output doesn't include `Match` blocks unless you pass `-C user=...,host=...,addr=...`, so with `--sshd-t` you only audit the global view (or one connection's view).
+- CIS benchmarks differ a bit between distros and versions. The thresholds here follow the common ones (Ubuntu and RHEL level 1, plus a few level 2 items marked low).
+
+## Project layout
+
+```
+src/sshd_config_auditor/
+  parser.py   sshd_config and sshd -T parsing, Include and Match handling
+  checks.py   the 27 checks, defaults, algorithm list logic
+  report.py   text, json, sarif and ansible output
+  cli.py      argument parsing and exit codes
+examples/     weak and hardened configs, real sshd -T output
+tests/        pytest suite
+```
+
+## Tests
+
+```bash
+pip install -e . pytest
+pytest -q
+```
+
+CI runs them on Python 3.10, 3.12 and 3.13 on Linux and on Windows.
+
+## Things I want to add
+
+- Check `/etc/ssh/moduli` for small DH groups.
+- Read `-C` connection specs and audit every Match combination with `sshd -T`.
+- A `--fix` mode that writes a patched copy of the config.
+- Optional checks for the client side (`ssh_config`).
+
+## License
+
+MIT, see [LICENSE](LICENSE).
