@@ -1,0 +1,19 @@
+# Typical config from an old VPS image that was never hardened
+Port 22
+Protocol 2
+HostKey /etc/ssh/ssh_host_rsa_key
+HostKey /etc/ssh/ssh_host_dsa_key
+PermitRootLogin yes
+PasswordAuthentication yes
+PermitEmptyPasswords no
+ChallengeResponseAuthentication no
+UsePAM yes
+X11Forwarding yes
+PrintMotd no
+MaxAuthTries 10
+Ciphers aes128-ctr,aes256-ctr,aes128-cbc,3des-cbc
+MACs hmac-sha2-256,hmac-sha1,hmac-md5
+KexAlgorithms curve25519-sha256,diffie-hellman-group14-sha1
+LoginGraceTime 2m
+AcceptEnv LANG LC_*
+Subsystem sftp /usr/lib/openssh/sftp-server
