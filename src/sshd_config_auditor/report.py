@@ -148,6 +148,7 @@ def render_ansible(findings: list[Finding], config_path: str = "/etc/ssh/sshd_co
                 f"        regexp: '^\\s*#?\\s*{keyword}\\s'",
                 f"        line: \"{keyword} {value}\"",
                 "        insertbefore: '^\\s*Match\\s'",
+                "        firstmatch: true",
                 "        validate: /usr/sbin/sshd -t -f %s",
                 "      notify: Restart sshd",
             ]

@@ -23,7 +23,7 @@ classifiers = [
 Homepage = "https://github.com/mirmueezakhtar/sshd-config-auditor"
 
 [project.scripts]
-sshd-config-auditor = "sshd_config_auditor.cli:main"
+sshd-config-auditor = "sshd_config_auditor.cli:run"
 
 [tool.setuptools.packages.find]
 where = ["src"]
